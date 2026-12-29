@@ -86,3 +86,47 @@ class Tests(unittest.TestCase):
     def test_logout(self):
         c.logout(dict(host="h", client_id="id", sub="s", access_token="a"))
         self.assertEqual(json.loads(c.FILE.read_text()), dict(host="h", client_id="id", sub="s"))
+
+    def test_explicit_sync_only(self):
+        target = dict(workspace=str(c.uuid.uuid4()), key_id=str(c.uuid.uuid4()), project=None)
+        key = "cy-connect-" + "x" * 43
+        c.save(dict(scope=c.PLAN, access_token="oauth", expires=c.time.time()+600))
+        sent = []
+
+        def fake(url, data, token):
+            if url == c.API + "/responses":
+                self.assertEqual(token, "oauth")
+                return io.BytesIO(b'data: {"type":"response.completed","response":{"usage":{"input_tokens":8,"output_tokens":2}}}\n')
+            self.assertEqual(url, c.REPORTS)
+            self.assertEqual(token, key)
+            sent.append(data)
+            if data["action"] == "check":
+                return io.BytesIO(json.dumps(dict(scopes=["connect-byos"], **target)).encode())
+            return io.BytesIO(json.dumps(data).encode())
+
+        with patch.object(c, "request", fake), patch.object(c.sys.stdin, "isatty", return_value=True), \
+                patch.object(c.getpass, "getpass", return_value=key), patch("builtins.input", side_effect=["pair", "private", "private"]), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            c.main(["pair"])
+            c.main(["ask", "gpt-secret"])
+            self.assertEqual(len(sent), 1)
+            c.main(["ask", "gpt-secret", "--sync"])
+            self.assertEqual(len(sent), 3)
+            self.assertEqual(sent[-1], dict(action="subscription", family="gpt", request_id=sent[-1]["request_id"],
+                                           input_tokens=8, output_tokens=2))
+            target["workspace"] = str(c.uuid.uuid4())
+            with self.assertRaises(c.Stop):
+                c.main(["ask", "gpt-test", "--sync"])
+            c.main(["unpair"])
+            self.assertNotIn(key, c.FILE.read_text())
+            with self.assertRaises(c.Stop):
+                c.main(["ask", "gpt-test", "--sync"])
+
+    def test_no_retry_or_missing_usage(self):
+        with patch.object(c, "read", side_effect=TimeoutError) as send, redirect_stderr(io.StringIO()) as err:
+            c.report("key", "model", {})
+            c.report("key", "model", {"input_tokens": True, "output_tokens": 2})
+            send.assert_not_called()
+            c.report("key", "model", {"input_tokens": 1, "output_tokens": 2})
+            send.assert_called_once()
+            self.assertIn("unconfirmed", err.getvalue())

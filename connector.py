@@ -1,6 +1,8 @@
 """Single-account, interactive ChatGPT plan client for POSIX desktops."""
 import base64
 import fcntl
+import getpass
+import re
 import hashlib
 import json
 import os
@@ -188,15 +190,66 @@ def stream(lines):
             print()
             print("ChatGPT plan | input", usage.get("input_tokens", "?"),
                   "| output", usage.get("output_tokens", "?"), file=sys.stderr)
-            return
+            return usage
         elif kind in ("error", "response.failed", "response.incomplete"):
             break
     raise Stop("Incomplete response. Check usage at " + USAGE)
 
 
+REPORTS = "https://api.codeyieldai.com/v1/connect/events"
+
+
+def destination(key):
+    if not re.fullmatch(r"cy-connect-[A-Za-z0-9_-]{43}", key):
+        raise Stop("Use a CodeYield subscription reporting key.")
+    try:
+        info = read(REPORTS, {"action": "check"}, key)
+        if info["scopes"] != ["connect-byos"]:
+            raise ValueError
+        return {k: str(uuid.UUID(info[k])) if info[k] is not None else None
+                for k in ("workspace", "project", "key_id")}
+    except Exception:
+        raise Stop("Cannot verify subscription key. Check workspace access and reporting settings.") from None
+
+
+def pair(record):
+    check_scope(record)
+    if not sys.stdin.isatty():
+        raise Stop("Pair from an interactive terminal.")
+    key = getpass.getpass("CodeYield reporting key (never an OpenAI token): ").strip()
+    target = destination(key)
+    if not target["workspace"] or not target["key_id"]:
+        raise Stop("Missing workspace or key identity.")
+    print("Workspace", target["workspace"], "| Project", target["project"] or "workspace default")
+    print("Only ask MODEL --sync shares model family, random report ID and token counts.")
+    print("Each accepted report uses one workspace request. The key is saved locally.")
+    if input("Type pair to save this destination: ") != "pair":
+        raise Stop("Pairing cancelled.")
+    save({**record, "reporting": {"key": key, "target": target}})
+
+
+def report(key, model, usage):
+    counts = {k: usage.get(k) for k in ("input_tokens", "output_tokens")}
+    if not all(type(v) is int and 0 <= v <= 10_000_000 for v in counts.values()):
+        print("Usage incomplete. No report sent.", file=sys.stderr)
+        return
+    family = "codex" if "codex" in model.lower() else "gpt" if model.startswith("gpt-") else "other"
+    body = dict(action="subscription", request_id=uuid.uuid4().hex, family=family, **counts)
+    try:
+        result = read(REPORTS, body, key)
+        if result["action"] != "subscription" or result["request_id"] != body["request_id"]:
+            raise ValueError
+    except Exception:
+        print("Usage sync unconfirmed. Check the dashboard. No inference retry.", file=sys.stderr)
+        return
+    print("Usage reported to CodeYield.", file=sys.stderr)
+
+
 def main(args):
-    if args not in (["login"], ["logout"], ["models"]) and not (len(args) == 2 and args[0] == "ask"):
-        raise Stop("Usage: python connector.py login | models | ask MODEL | logout")
+    sync = len(args) == 3 and args[0] == "ask" and args[2] == "--sync"
+    if args not in (["login"], ["logout"], ["models"], ["pair"], ["unpair"]) and not (
+            sync or (len(args) == 2 and args[0] == "ask" and args[1] != "--sync")):
+        raise Stop("Usage: python connector.py login | models | pair | unpair | ask MODEL [--sync] | logout")
     ROOT.mkdir(mode=0o700, exist_ok=True)
     if ROOT.is_symlink() or ROOT.stat().st_uid != os.getuid() or ROOT.stat().st_mode & 0o077:
         raise Stop("Session directory must be private and owned by you.")
@@ -205,6 +258,14 @@ def main(args):
         if not FILE.exists():
             save({"host": uuid.uuid4().urn})
         record = json.loads(FILE.read_text())
+        if args == ["pair"]:
+            pair(record)
+            return
+        if args == ["unpair"]:
+            record.pop("reporting", None)
+            save(record)
+            print("Local pairing removed. Revoke the key in CodeYield if no longer needed.")
+            return
         if args == ["login"]:
             login(record)
             print("Connected.")
@@ -219,13 +280,21 @@ def main(args):
                 print(model["id"])
             return
         check_scope(record)
+        if sync:
+            binding = record.get("reporting")
+            if not binding or destination(binding["key"]) != binding["target"]:
+                raise Stop("Pair this workspace before syncing. No prompt sent.")
+            print("Sharing token counts and model family with workspace", binding["target"]["workspace"],
+                  "| Project", binding["target"]["project"] or "default", file=sys.stderr)
         prompt = input("Prompt > ")
         if not prompt.strip():
             raise Stop("Empty prompt.")
         data = dict(model=args[1], stream=True, store=False,
                     input=[dict(role="user", content=prompt)])
         with request(API + "/responses", data, access(record)) as response:
-            stream(response)
+            usage = stream(response)
+        if sync:
+            report(binding["key"], args[1], usage)
 
 
 if __name__ == "__main__":
